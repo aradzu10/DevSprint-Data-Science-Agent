@@ -227,6 +227,69 @@ Your response must be valid JSON only, no other text."""
             raise ValueError(f"Failed to extract JSON from response: {response_text[:200]}...")
 
 
+class OpenAIBackend(ReasoningBackend):
+    """OpenAI / Ollama reasoning backend (OpenAI-compatible API)."""
+
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        model: str = "gpt-4o-mini",
+        base_url: Optional[str] = None
+    ):
+        try:
+            from openai import OpenAI
+        except ImportError:
+            raise ImportError("openai not installed. Install with: pip install openai")
+
+        if base_url:
+            self.client = OpenAI(base_url=base_url, api_key=api_key or "ollama")
+        else:
+            api_key = api_key or os.getenv("OPENAI_API_KEY")
+            if not api_key:
+                raise ValueError("OpenAI API key required. Set OPENAI_API_KEY env var")
+            self.client = OpenAI(api_key=api_key)
+        self.model_name = model
+
+    def generate(
+        self,
+        prompt: str,
+        system_prompt: Optional[str] = None,
+        temperature: float = 0.1,
+        max_tokens: int = 2048
+    ) -> str:
+        messages = []
+        if system_prompt:
+            messages.append({"role": "system", "content": system_prompt})
+        messages.append({"role": "user", "content": prompt})
+        response = self.client.chat.completions.create(
+            model=self.model_name, messages=messages,
+            temperature=temperature, max_tokens=max_tokens
+        )
+        return response.choices[0].message.content
+
+    def generate_structured(
+        self,
+        prompt: str,
+        schema: Dict[str, Any],
+        system_prompt: Optional[str] = None
+    ) -> Dict[str, Any]:
+        import json
+        import re
+        schema_str = json.dumps(schema, indent=2)
+        structured_prompt = f"{prompt}\n\nRespond with valid JSON matching this schema:\n{schema_str}\n\nYour response must be valid JSON only, no other text."
+        response_text = self.generate(structured_prompt, system_prompt)
+        try:
+            return json.loads(response_text)
+        except json.JSONDecodeError:
+            json_match = re.search(r'```json\s*\n(.*?)\n```', response_text, re.DOTALL)
+            if json_match:
+                return json.loads(json_match.group(1))
+            json_match = re.search(r'\{.*\}', response_text, re.DOTALL)
+            if json_match:
+                return json.loads(json_match.group(0))
+            raise ValueError(f"Failed to extract JSON from response: {response_text[:200]}...")
+
+
 class ReasoningEngine:
     """
     Main reasoning engine.
@@ -245,17 +308,25 @@ class ReasoningEngine:
         
         Args:
             backend: Custom backend instance
-            provider: 'gemini' or 'groq' (if backend not provided)
+            provider: 'gemini', 'groq', 'openai', or 'ollama' (if backend not provided)
         """
         if backend:
             self.backend = backend
         else:
             provider = provider or os.getenv("LLM_PROVIDER", "gemini")
-            
+
             if provider == "gemini":
                 self.backend = GeminiBackend()
             elif provider == "groq":
                 self.backend = GroqBackend()
+            elif provider == "openai":
+                self.backend = OpenAIBackend(model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"))
+            elif provider == "ollama":
+                base_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
+                self.backend = OpenAIBackend(
+                    model=os.getenv("OLLAMA_MODEL", "llama3.1"),
+                    base_url=base_url
+                )
             else:
                 raise ValueError(f"Unsupported provider: {provider}")
         
@@ -313,7 +384,7 @@ def get_reasoner(
     
     Args:
         backend: Custom backend instance
-        provider: 'gemini' or 'groq'
+        provider: 'gemini', 'groq', 'openai', or 'ollama'
         
     Returns:
         ReasoningEngine instance

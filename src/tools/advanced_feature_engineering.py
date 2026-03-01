@@ -645,10 +645,32 @@ Format your response as JSON:
         except Exception as e:
             print(f"   ⚠️ Gemini failed: {str(e)}")
     
+    # Try OpenAI if Groq and Gemini failed or not available
+    if not llm_response and (os.getenv("OPENAI_API_KEY") or os.getenv("LLM_PROVIDER") in ["ollama", "openai"]):
+        try:
+            from openai import OpenAI
+            if os.getenv("LLM_PROVIDER") == "ollama":
+                base_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
+                client = OpenAI(base_url=base_url, api_key="ollama")
+                model_name = os.getenv("OLLAMA_MODEL", "llama3.1")
+            else:
+                client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+                model_name = os.getenv("OPENAI_MODEL", "gpt-4o")
+            response = client.chat.completions.create(
+                model=model_name,
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.7,
+                max_tokens=2000
+            )
+            llm_response = response.choices[0].message.content
+            print(f"   ✓ Using OpenAI/Ollama LLM ({model_name})")
+        except Exception as e:
+            print(f"   ⚠️ OpenAI/Ollama failed: {str(e)}")
+
     if not llm_response:
         return {
             "status": "error",
-            "message": "No LLM API key available. Set GROQ_API_KEY or GEMINI_API_KEY environment variable."
+            "message": "No LLM API key available. Set GROQ_API_KEY, GEMINI_API_KEY, or OPENAI_API_KEY, or use LLM_PROVIDER=ollama."
         }
     
     try:

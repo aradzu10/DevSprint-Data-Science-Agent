@@ -111,7 +111,7 @@ An intelligent **multi-agent AI system** for automated end-to-end data science w
 
 | Component | Technology |
 |-----------|------------|
-| **LLM Provider** | Mistral (mistral-large-latest) / Gemini / Groq |
+| **LLM Provider** | Mistral / Gemini / Groq / OpenAI / Ollama |
 | **Backend** | FastAPI + Python 3.12 |
 | **Frontend** | React 19 + TypeScript + Vite + Tailwind |
 | **Data Processing** | Polars (primary) + Pandas (XGBoost compatibility) |
@@ -160,9 +160,13 @@ src/
 MISTRAL_API_KEY=your_mistral_key      # Recommended
 GEMINI_API_KEY=your_gemini_key        # Alternative
 GROQ_API_KEY=your_groq_key            # Alternative
+OPENAI_API_KEY=your_openai_key        # Alternative
 
 # Optional
-LLM_PROVIDER=mistral                  # mistral, gemini, or groq
+LLM_PROVIDER=mistral                  # mistral, gemini, groq, openai, or ollama
+OPENAI_MODEL=gpt-4o                   # Optional, default: gpt-4o (for openai provider)
+OLLAMA_BASE_URL=http://localhost:11434/v1  # Optional, default shown (for ollama provider)
+OLLAMA_MODEL=llama3.1                 # Optional, default: llama3.1 (for ollama provider)
 MAX_ITERATIONS=20                     # Max workflow steps
 
 # Supabase (for authentication)

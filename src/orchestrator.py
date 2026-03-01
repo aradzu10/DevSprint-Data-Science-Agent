@@ -160,9 +160,10 @@ class DataScienceCopilot:
     feature engineering, and model training tools.
     """
     
-    def __init__(self, groq_api_key: Optional[str] = None, 
+    def __init__(self, groq_api_key: Optional[str] = None,
                  google_api_key: Optional[str] = None,
                  mistral_api_key: Optional[str] = None,
+                 openai_api_key: Optional[str] = None,
                  cache_db_path: Optional[str] = None,
                  reasoning_effort: str = "medium",
                  provider: Optional[str] = None,
@@ -219,6 +220,7 @@ class DataScienceCopilot:
             self.reasoning_effort = reasoning_effort
             self.gemini_model = None
             self.groq_client = None
+            self.openai_client = None
             print(f"🤖 Initialized with Mistral provider - Model: {self.model}")
             
         elif self.provider == "groq":
@@ -232,6 +234,7 @@ class DataScienceCopilot:
             self.reasoning_effort = reasoning_effort
             self.gemini_model = None
             self.mistral_client = None
+            self.openai_client = None
             print(f"🤖 Initialized with Groq provider - Model: {self.model}")
             
         elif self.provider == "gemini":
@@ -258,11 +261,35 @@ class DataScienceCopilot:
             )
             self.groq_client = None
             self.mistral_client = None
+            self.openai_client = None
             print(f"🤖 Initialized with Gemini provider - Model: {self.model}")
-            
+
+        elif self.provider == "openai":
+            from openai import OpenAI
+            api_key = openai_api_key or os.getenv("OPENAI_API_KEY")
+            if not api_key:
+                raise ValueError("OpenAI API key required. Set OPENAI_API_KEY env var")
+            self.openai_client = OpenAI(api_key=api_key.strip())
+            self.model = os.getenv("OPENAI_MODEL", "gpt-4o")
+            self.reasoning_effort = reasoning_effort
+            self.gemini_model = None
+            self.groq_client = None
+            self.mistral_client = None
+            print(f"🤖 Initialized with OpenAI provider - Model: {self.model}")
+
+        elif self.provider == "ollama":
+            from openai import OpenAI
+            base_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
+            self.openai_client = OpenAI(base_url=base_url, api_key="ollama")
+            self.model = os.getenv("OLLAMA_MODEL", "llama3.1")
+            self.reasoning_effort = reasoning_effort
+            self.gemini_model = None
+            self.groq_client = None
+            self.mistral_client = None
+            print(f"🤖 Initialized with Ollama provider - Model: {self.model} @ {base_url}")
+
         else:
-            raise ValueError(f"Invalid provider: {self.provider}. Must be 'mistral', 'groq', or 'gemini'")
-            raise ValueError(f"Unsupported provider: {self.provider}. Choose 'groq' or 'gemini'")
+            raise ValueError(f"Invalid provider: {self.provider}. Must be 'mistral', 'groq', 'gemini', 'openai', or 'ollama'")
         
         # Initialize cache
         cache_path = cache_db_path or os.getenv("CACHE_DB_PATH", "./cache_db/cache.db")
@@ -279,7 +306,9 @@ class DataScienceCopilot:
         provider_max_tokens = {
             "mistral": 128000,  # Mistral Large
             "groq": 32768,     # Llama 3.3 70B
-            "gemini": 1000000  # Gemini 2.5 Flash
+            "gemini": 1000000, # Gemini 2.5 Flash
+            "openai": 128000,  # gpt-4o context
+            "ollama": 32768,   # conservative; model-dependent
         }
         max_context = provider_max_tokens.get(self.provider, 128000)
         self.token_manager = get_token_manager(model=self.model, max_tokens=max_context)
@@ -349,6 +378,14 @@ class DataScienceCopilot:
             self.tpm_limit = 32000  # More generous
             self.rpm_limit = 15
             self.min_api_call_interval = 1.0  # Gemini free tier: safer spacing
+        elif self.provider == "openai":
+            self.tpm_limit = 32000  # More generous
+            self.rpm_limit = 15
+            self.min_api_call_interval = 0.1
+        elif self.provider == "ollama":
+            self.tpm_limit = 9999999  # Local, no real limit
+            self.rpm_limit = 9999
+            self.min_api_call_interval = 0.0
         
         # Rate limiting for Gemini (10 RPM free tier)
         self.last_api_call_time = 0
@@ -3356,7 +3393,7 @@ You receive quality reports from EDA agent and deliver clean data to modeling ag
                     print(f"⚠️  Emergency pruning (conversation > 15K tokens, keeping last 8 exchanges)")
                 
                 # 💰 Token budget management (TPM limit)
-                if self.provider in ["mistral", "groq"]:
+                if self.provider in ["mistral", "groq", "openai", "ollama"]:
                     # Reset minute counter if needed
                     elapsed = time.time() - self.minute_start_time
                     if elapsed > 60:
@@ -3402,7 +3439,7 @@ You receive quality reports from EDA agent and deliver clean data to modeling ag
                 # 🔥 CRITICAL: Validate message order for Mistral API compliance
                 # Mistral requires: system → user → assistant → tool (only after assistant with tool_calls) → assistant → user...
                 # NEVER: user → tool (this causes "Unexpected role 'tool' after role 'user'" error)
-                if self.provider in ["mistral", "groq"]:
+                if self.provider in ["mistral", "groq", "openai", "ollama"]:
                     validated_messages = []
                     for i, msg in enumerate(messages):
                         role = get_role(msg)
@@ -3574,7 +3611,40 @@ You receive quality reports from EDA agent and deliver clean data to modeling ag
                         else:
                             # Not a rate limit error, re-raise
                             raise
-                
+
+                elif self.provider in ["openai", "ollama"]:
+                    try:
+                        response = self.openai_client.chat.completions.create(
+                            model=self.model,
+                            messages=messages,
+                            tools=tools_to_use,
+                            tool_choice="auto",
+                            parallel_tool_calls=False,
+                            temperature=0.1,
+                            max_tokens=4096
+                        )
+                        self.api_calls_made += 1
+                        self.last_api_call_time = time.time()
+                        if hasattr(response, 'usage') and response.usage:
+                            tokens_used = response.usage.total_tokens
+                            self.tokens_this_minute += tokens_used
+                            print(f"📊 Tokens: {tokens_used} this call | {self.tokens_this_minute}/{self.tpm_limit} this minute")
+                            if hasattr(self, 'session') and self.session:
+                                progress_manager.emit(self.session.session_id, {
+                                    'type': 'token_update',
+                                    'message': f"📊 Tokens: {tokens_used} this call | {self.tokens_this_minute}/{self.tpm_limit} this minute",
+                                    'tokens_used': tokens_used,
+                                    'tokens_this_minute': self.tokens_this_minute,
+                                    'tpm_limit': self.tpm_limit
+                                })
+                        response_message = response.choices[0].message
+                        tool_calls = response_message.tool_calls
+                        final_content = self._extract_content_text(response_message.content)
+                    except Exception as openai_error:
+                        error_str = str(openai_error)
+                        print(f"❌ OPENAI/OLLAMA ERROR: {error_str[:300]}")
+                        raise
+
                 # Check if done (no tool calls)
                 if not tool_calls:
                     # Final response
@@ -3647,7 +3717,7 @@ You receive quality reports from EDA agent and deliver clean data to modeling ag
                     return result
                 
                 # Execute tool calls (provider-specific format)
-                if self.provider in ["groq", "mistral"]:
+                if self.provider in ["groq", "mistral", "openai", "ollama"]:
                     messages.append(response_message)
                 
                 # 🚀 PARALLEL EXECUTION: Detect multiple independent tool calls
@@ -3660,7 +3730,7 @@ You receive quality reports from EDA agent and deliver clean data to modeling ag
                     tool_executions = []
                     heavy_tools = []
                     for idx, tc in enumerate(tool_calls):
-                        if self.provider in ["groq", "mistral"]:
+                        if self.provider in ["groq", "mistral", "openai", "ollama"]:
                             tool_name = tc.function.name
                             tool_args_raw = tc.function.arguments
                             # Sanitize tool name
@@ -3756,7 +3826,7 @@ You receive quality reports from EDA agent and deliver clean data to modeling ag
                                 clean_tool_result = self._make_json_serializable(tool_result)
                                 compressed_result = self._compress_tool_result(tool_name, clean_tool_result)
                                 
-                                if self.provider in ["mistral", "groq"]:
+                                if self.provider in ["mistral", "groq", "openai", "ollama"]:
                                     messages.append({
                                         "role": "tool",
                                         "tool_call_id": tool_call_id,
@@ -3769,7 +3839,7 @@ You receive quality reports from EDA agent and deliver clean data to modeling ag
                                         "name": tool_name,
                                         "content": json.dumps(compressed_result)
                                     })
-                            
+
                             # Skip sequential execution
                             continue
                             
@@ -3780,7 +3850,7 @@ You receive quality reports from EDA agent and deliver clean data to modeling ag
                 # Sequential execution (fallback or single tool)
                 for tool_call in tool_calls:
                     # Extract tool name and args (provider-specific)
-                    if self.provider in ["groq", "mistral"]:
+                    if self.provider in ["groq", "mistral", "openai", "ollama"]:
                         tool_name = tool_call.function.name
                         tool_args = json.loads(tool_call.function.arguments)
                         tool_call_id = tool_call.id
@@ -4146,7 +4216,7 @@ You receive quality reports from EDA agent and deliver clean data to modeling ag
                         })
                         
                         # CRITICAL: Add mock tool response to maintain message balance
-                        if self.provider in ["mistral", "groq"]:
+                        if self.provider in ["mistral", "groq", "openai", "ollama"]:
                             messages.append({
                                 "role": "tool",
                                 "tool_call_id": tool_call_id,
@@ -4194,7 +4264,7 @@ You receive quality reports from EDA agent and deliver clean data to modeling ag
                                     )
                                 }
                                 # CRITICAL: Add mock tool response
-                                if self.provider in ["mistral", "groq"]:
+                                if self.provider in ["mistral", "groq", "openai", "ollama"]:
                                     messages.append({
                                         "role": "tool",
                                         "tool_call_id": tool_call_id,
@@ -4226,7 +4296,7 @@ You receive quality reports from EDA agent and deliver clean data to modeling ag
                                     )
                                 }
                                 # CRITICAL: Add mock tool response
-                                if self.provider in ["mistral", "groq"]:
+                                if self.provider in ["mistral", "groq", "openai", "ollama"]:
                                     messages.append({
                                         "role": "tool",
                                         "tool_call_id": tool_call_id,
@@ -4259,7 +4329,7 @@ You receive quality reports from EDA agent and deliver clean data to modeling ag
                                 )
                             }
                             # CRITICAL: Add mock tool response
-                            if self.provider in ["mistral", "groq"]:
+                            if self.provider in ["mistral", "groq", "openai", "ollama"]:
                                 messages.append({
                                     "role": "tool",
                                     "tool_call_id": tool_call_id,
@@ -4291,7 +4361,7 @@ You receive quality reports from EDA agent and deliver clean data to modeling ag
                                 )
                             }
                             # CRITICAL: Add mock tool response
-                            if self.provider in ["mistral", "groq"]:
+                            if self.provider in ["mistral", "groq", "openai", "ollama"]:
                                 messages.append({
                                     "role": "tool",
                                     "tool_call_id": tool_call_id,
@@ -4323,7 +4393,7 @@ You receive quality reports from EDA agent and deliver clean data to modeling ag
                                 )
                             }
                             # CRITICAL: Add mock tool response
-                            if self.provider in ["mistral", "groq"]:
+                            if self.provider in ["mistral", "groq", "openai", "ollama"]:
                                 messages.append({
                                     "role": "tool",
                                     "tool_call_id": tool_call_id,
@@ -4427,7 +4497,7 @@ You receive quality reports from EDA agent and deliver clean data to modeling ag
                             
                             # CRITICAL: Add mock tool response to maintain message balance
                             # (Mistral API requires: every tool call must have a matching tool response)
-                            if self.provider in ["mistral", "groq"]:
+                            if self.provider in ["mistral", "groq", "openai", "ollama"]:
                                 messages.append({
                                     "role": "tool",
                                     "tool_call_id": tool_call_id,
@@ -4640,7 +4710,7 @@ You receive quality reports from EDA agent and deliver clean data to modeling ag
                     self._update_workflow_state(tool_name, tool_result)
                     
                     # ⚡ CRITICAL FIX: Add tool result back to messages so LLM sees it in next iteration!
-                    if self.provider in ["mistral", "groq"]:
+                    if self.provider in ["mistral", "groq", "openai", "ollama"]:
                         # For Mistral/Groq, add tool message with the result
                         # **COMPRESS RESULT** for small context models
                         clean_tool_result = self._make_json_serializable(tool_result)

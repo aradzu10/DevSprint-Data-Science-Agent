@@ -10,11 +10,9 @@ import re
 from typing import Dict, Any, List, Optional
 from pathlib import Path
 import time
-import httpx
 
-from groq import Groq
-import google.generativeai as genai
 from dotenv import load_dotenv
+from .reasoning import ReasoningEngine
 
 from .cache.cache_manager import CacheManager
 from .tools.tools_registry import TOOLS, get_all_tool_names, get_tools_by_category
@@ -160,11 +158,7 @@ class DataScienceCopilot:
     feature engineering, and model training tools.
     """
     
-    def __init__(self, groq_api_key: Optional[str] = None,
-                 google_api_key: Optional[str] = None,
-                 mistral_api_key: Optional[str] = None,
-                 openai_api_key: Optional[str] = None,
-                 cache_db_path: Optional[str] = None,
+    def __init__(self, cache_db_path: Optional[str] = None,
                  reasoning_effort: str = "medium",
                  provider: Optional[str] = None,
                  session_id: Optional[str] = None,
@@ -173,18 +167,16 @@ class DataScienceCopilot:
                  progress_callback: Optional[callable] = None):
         """
         Initialize the Data Science Copilot.
-        
+
         Args:
-            groq_api_key: Groq API key (or set GROQ_API_KEY env var)
-            google_api_key: Google API key (or set GOOGLE_API_KEY env var)
-            mistral_api_key: Mistral API key (or set MISTRAL_API_KEY env var)
             cache_db_path: Path to cache database
-            reasoning_effort: Reasoning effort for Groq ('low', 'medium', 'high')
-            provider: LLM provider - 'groq' or 'gemini' (or set LLM_PROVIDER env var)
+            reasoning_effort: Reasoning effort level ('low', 'medium', 'high')
+            provider: LLM provider - 'mistral', 'groq', 'gemini', 'openai', or 'ollama'
+                      (or set LLM_PROVIDER env var)
             session_id: Session ID to resume (None = auto-resume recent or create new)
             use_session_memory: Enable session-based memory for context across requests
-            use_compact_prompts: Use compact prompts for small context window models (e.g., Groq)
-            progress_callback: Optional callback function to report progress (receives step_name, status)
+            use_compact_prompts: Use compact prompts for small context window models
+            progress_callback: Optional callback function to report progress
         """
         # Load environment variables
         load_dotenv()
@@ -195,101 +187,17 @@ class DataScienceCopilot:
         # Store HTTP session key for SSE streaming (set by app.py)
         self.http_session_key = None
         
-        # Determine provider
-        self.provider = provider or os.getenv("LLM_PROVIDER", "mistral").lower()
-        
         # Use compact prompts as specified (multi-agent has focused prompts per specialist)
         self.use_compact_prompts = use_compact_prompts
-        
-        if self.provider == "mistral":
-            # Initialize Mistral client
-            api_key = mistral_api_key or os.getenv("MISTRAL_API_KEY")
-            if not api_key:
-                raise ValueError("Mistral API key must be provided or set in MISTRAL_API_KEY env var")
-            
-            # Try new SDK first (v1.x), fall back to old SDK (v0.x)
-            try:
-                from mistralai import Mistral  # New SDK (v1.x)
-                self.mistral_client = Mistral(api_key=api_key.strip())
-            except ImportError:
-                # Fall back to old SDK (v0.x)
-                from mistralai.client import MistralClient
-                self.mistral_client = MistralClient(api_key=api_key.strip())
-            
-            self.model = os.getenv("MISTRAL_MODEL", "mistral-large-latest")
-            self.reasoning_effort = reasoning_effort
-            self.gemini_model = None
-            self.groq_client = None
-            self.openai_client = None
-            print(f"🤖 Initialized with Mistral provider - Model: {self.model}")
-            
-        elif self.provider == "groq":
-            # Initialize Groq client
-            api_key = groq_api_key or os.getenv("GROQ_API_KEY")
-            if not api_key:
-                raise ValueError("Groq API key must be provided or set in GROQ_API_KEY env var")
-            
-            self.groq_client = Groq(api_key=api_key.strip())
-            self.model = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
-            self.reasoning_effort = reasoning_effort
-            self.gemini_model = None
-            self.mistral_client = None
-            self.openai_client = None
-            print(f"🤖 Initialized with Groq provider - Model: {self.model}")
-            
-        elif self.provider == "gemini":
-            # Initialize Gemini client
-            api_key = google_api_key or os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
-            if not api_key:
-                raise ValueError("Google API key must be provided or set in GOOGLE_API_KEY or GEMINI_API_KEY env var")
-            
-            genai.configure(api_key=api_key.strip())
-            self.model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
-            
-            # Configure safety settings to be more permissive for data science content
-            safety_settings = [
-                {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},
-                {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"},
-                {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE"},
-                {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"},
-            ]
-            
-            self.gemini_model = genai.GenerativeModel(
-                self.model,
-                generation_config={"temperature": 0.1},
-                safety_settings=safety_settings
-            )
-            self.groq_client = None
-            self.mistral_client = None
-            self.openai_client = None
-            print(f"🤖 Initialized with Gemini provider - Model: {self.model}")
 
-        elif self.provider == "openai":
-            from openai import OpenAI
-            api_key = openai_api_key or os.getenv("OPENAI_API_KEY")
-            if not api_key:
-                raise ValueError("OpenAI API key required. Set OPENAI_API_KEY env var")
-            self.openai_client = OpenAI(api_key=api_key.strip())
-            self.model = os.getenv("OPENAI_MODEL", "gpt-4o")
-            self.reasoning_effort = reasoning_effort
-            self.gemini_model = None
-            self.groq_client = None
-            self.mistral_client = None
-            print(f"🤖 Initialized with OpenAI provider - Model: {self.model}")
-
-        elif self.provider == "ollama":
-            from openai import OpenAI
-            base_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
-            self.openai_client = OpenAI(base_url=base_url, api_key="ollama")
-            self.model = os.getenv("OLLAMA_MODEL", "llama3.1")
-            self.reasoning_effort = reasoning_effort
-            self.gemini_model = None
-            self.groq_client = None
-            self.mistral_client = None
-            print(f"🤖 Initialized with Ollama provider - Model: {self.model} @ {base_url}")
-
-        else:
-            raise ValueError(f"Invalid provider: {self.provider}. Must be 'mistral', 'groq', 'gemini', 'openai', or 'ollama'")
+        # Initialize reasoning engine — owns all provider-specific client logic
+        self.reasoner = ReasoningEngine(
+            provider=provider or os.getenv("LLM_PROVIDER", "mistral"),
+        )
+        self.provider = self.reasoner.provider
+        self.model = self.reasoner.backend.model_name
+        self.reasoning_effort = reasoning_effort
+        print(f"🤖 Initialized with {self.provider} provider - Model: {self.model}")
         
         # Initialize cache
         cache_path = cache_db_path or os.getenv("CACHE_DB_PATH", "./cache_db/cache.db")
@@ -302,15 +210,7 @@ class DataScienceCopilot:
         self.recovery_manager = get_recovery_manager()
         
         # 📊 Initialize token budget manager
-        # Calculate max tokens based on provider
-        provider_max_tokens = {
-            "mistral": 128000,  # Mistral Large
-            "groq": 32768,     # Llama 3.3 70B
-            "gemini": 1000000, # Gemini 2.5 Flash
-            "openai": 128000,  # gpt-4o context
-            "ollama": 32768,   # conservative; model-dependent
-        }
-        max_context = provider_max_tokens.get(self.provider, 128000)
+        max_context = self.reasoner.backend.context_window
         self.token_manager = get_token_manager(model=self.model, max_tokens=max_context)
         
         # ⚡ Parallel executor DISABLED - running tools sequentially for stability
@@ -364,30 +264,13 @@ class DataScienceCopilot:
         self.tokens_this_minute = 0
         self.minute_start_time = time.time()
         self.api_calls_made = 0
-        
-        # Provider-specific limits
-        if self.provider == "mistral":
-            self.tpm_limit = 500000  # 500K tokens/minute (very generous)
-            self.rpm_limit = 500     # 500 requests/minute
-            self.min_api_call_interval = 0.1  # Minimal delay
-        elif self.provider == "groq":
-            self.tpm_limit = 12000  # Tokens per minute
-            self.rpm_limit = 30     # Requests per minute
-            self.min_api_call_interval = 0.5  # Wait between calls
-        elif self.provider == "gemini":
-            self.tpm_limit = 32000  # More generous
-            self.rpm_limit = 15
-            self.min_api_call_interval = 1.0  # Gemini free tier: safer spacing
-        elif self.provider == "openai":
-            self.tpm_limit = 32000  # More generous
-            self.rpm_limit = 15
-            self.min_api_call_interval = 0.1
-        elif self.provider == "ollama":
-            self.tpm_limit = 9999999  # Local, no real limit
-            self.rpm_limit = 9999
-            self.min_api_call_interval = 0.0
-        
-        # Rate limiting for Gemini (10 RPM free tier)
+
+        # Provider-specific limits sourced from backend
+        limits = self.reasoner.backend.rate_limits
+        self.tpm_limit = limits["tpm"]
+        self.rpm_limit = limits["rpm"]
+        self.min_api_call_interval = limits["min_interval"]
+
         self.last_api_call_time = 0
         
         # Workflow state for context management (reduces token usage)
@@ -535,6 +418,19 @@ class DataScienceCopilot:
             "create_binned_features": create_binned_features,
         }
     
+    def _track_tokens(self, tokens_used: int) -> None:
+        """Update per-minute token counter and emit SSE token-update event."""
+        self.tokens_this_minute += tokens_used
+        print(f"📊 Tokens: {tokens_used} this call | {self.tokens_this_minute}/{self.tpm_limit} this minute")
+        if hasattr(self, "session") and self.session:
+            progress_manager.emit(self.session.session_id, {
+                "type": "token_update",
+                "message": f"📊 Tokens: {tokens_used} this call | {self.tokens_this_minute}/{self.tpm_limit} this minute",
+                "tokens_used": tokens_used,
+                "tokens_this_minute": self.tokens_this_minute,
+                "tpm_limit": self.tpm_limit,
+            })
+
     def _extract_content_text(self, content) -> str:
         """Extract text from message content (handles both string and list formats)"""
         if content is None:
@@ -2141,6 +2037,126 @@ You receive quality reports from EDA agent and deliver clean data to modeling ag
             "plots": plots
         }
     
+    def _msg_role(self, msg) -> str:
+        if isinstance(msg, dict):
+            return msg.get('role', '')
+        return getattr(msg, 'role', '')
+
+    def _msg_has_tool_calls(self, msg) -> bool:
+        if isinstance(msg, dict):
+            return bool(msg.get('tool_calls'))
+        return bool(getattr(msg, 'tool_calls', None))
+
+    def _prune_messages(self, messages: list, target_col: str, recent: int = 8) -> list:
+        """Keep system + user + last `recent` messages, preserving tool call groups."""
+        system_msg = messages[0]
+        user_msg = messages[1]
+        recent_msgs = messages[-recent:]
+
+        cleaned_recent: list = []
+        i = 0
+        while i < len(recent_msgs):
+            msg = recent_msgs[i]
+            role = self._msg_role(msg)
+
+            if role == 'assistant' and self._msg_has_tool_calls(msg):
+                cleaned_recent.append(msg)
+                i += 1
+                while i < len(recent_msgs) and self._msg_role(recent_msgs[i]) == 'tool':
+                    cleaned_recent.append(recent_msgs[i])
+                    i += 1
+            elif role == 'tool':
+                i += 1
+            else:
+                cleaned_recent.append(msg)
+                i += 1
+
+        while cleaned_recent and self._msg_role(cleaned_recent[0]) == 'tool':
+            print(f"⚠️  Removed orphaned tool message at start of pruned history")
+            cleaned_recent.pop(0)
+
+        pruned = [system_msg, user_msg] + cleaned_recent
+
+        if target_col and self.workflow_state.task_type:
+            target_reminder = {
+                "role": "user",
+                "content": f"📌 REMINDER: Target column is '{target_col}' (Task: {self.workflow_state.task_type})"
+            }
+            pruned.insert(2, target_reminder)
+
+        return pruned
+
+    def _sanitize_arguments(self, tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        """Fix common LLM parameter hallucinations before tool execution."""
+        import inspect
+
+        if tool_name == "generate_ydata_profiling_report":
+            if "output_dir" in arguments and "output_path" not in arguments:
+                output_dir = arguments.pop("output_dir")
+                arguments["output_path"] = f"{output_dir}/ydata_profile.html"
+
+        if "target_column" in arguments and "target_col" not in arguments:
+            arguments["target_col"] = arguments.pop("target_column")
+            print(f"   ✓ Parameter remapped: target_column → target_col")
+
+        if tool_name == "train_baseline_models":
+            if "models" in arguments:
+                models_val = arguments.pop("models")
+                print(f"   ✓ Stripped invalid parameter 'models': {models_val}")
+                print(f"   ℹ️ train_baseline_models trains all baseline models automatically")
+            if "feature_columns" in arguments:
+                feature_cols = arguments.pop("feature_columns")
+                print(f"   ✓ Stripped invalid parameter 'feature_columns': {feature_cols}")
+                print(f"   ℹ️ train_baseline_models uses all numeric columns automatically")
+
+        if tool_name == "generate_model_report":
+            if "file_path" in arguments and "test_data_path" not in arguments:
+                arguments["test_data_path"] = arguments.pop("file_path")
+                print(f"   ✓ Parameter remapped: file_path → test_data_path")
+
+        if tool_name == "detect_model_issues":
+            for invalid_param in ["train_target_path", "test_target_path"]:
+                if invalid_param in arguments:
+                    val = arguments.pop(invalid_param)
+                    print(f"   ✓ Stripped invalid parameter '{invalid_param}': {val}")
+            if "train_data_path" not in arguments:
+                print(f"   ⚠️ WARNING: detect_model_issues requires 'train_data_path' parameter")
+
+        if tool_name == "create_statistical_features":
+            for invalid_param in ["lat_col", "lon_col", "latitude", "longitude"]:
+                if invalid_param in arguments:
+                    val = arguments.pop(invalid_param)
+                    print(f"   ✓ Stripped invalid parameter '{invalid_param}': {val}")
+                    print(f"   ℹ️ create_statistical_features creates row-wise stats (mean, std, min, max)")
+
+        # Generic: strip unknown kwargs to prevent "unexpected keyword argument" errors
+        tool_func = self.tool_functions.get(tool_name)
+        if tool_func is not None:
+            try:
+                sig = inspect.signature(tool_func)
+                valid_params = set(sig.parameters.keys())
+                invalid_args = [k for k in arguments.keys() if k not in valid_params]
+                has_var_keyword = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in sig.parameters.values()
+                )
+                if invalid_args and not has_var_keyword:
+                    for invalid_param in invalid_args:
+                        val = arguments.pop(invalid_param)
+                        print(f"   ✓ Stripped hallucinated parameter '{invalid_param}': {val}")
+                    print(f"   ℹ️ Valid parameters for {tool_name}: {list(valid_params)}")
+            except (ValueError, TypeError):
+                pass
+
+        if "output" in arguments and "output_path" not in arguments:
+            arguments["output_path"] = arguments.pop("output")
+
+        for key, value in list(arguments.items()):
+            if isinstance(value, str) and value.lower() in ["none", "null", "undefined"]:
+                arguments[key] = None
+
+        return arguments
+
     @retry_with_fallback(tool_name=None)  # 🛡️ ERROR RECOVERY: Auto-retry with fallback
     def _execute_tool(self, tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
         """
@@ -2214,87 +2230,7 @@ You receive quality reports from EDA agent and deliver clean data to modeling ag
                     except Exception as validation_error:
                         print(f"⚠️  Could not validate target column: {validation_error}")
             
-            # Fix common parameter mismatches from LLM hallucinations
-            if tool_name == "generate_ydata_profiling_report":
-                # LLM often calls with 'output_dir' instead of 'output_path'
-                if "output_dir" in arguments and "output_path" not in arguments:
-                    output_dir = arguments.pop("output_dir")
-                    # Convert directory to full file path
-                    arguments["output_path"] = f"{output_dir}/ydata_profile.html"
-            
-            # Fix target_column → target_col (common LLM mistake)
-            if "target_column" in arguments and "target_col" not in arguments:
-                arguments["target_col"] = arguments.pop("target_column")
-                print(f"   ✓ Parameter remapped: target_column → target_col")
-            
-            # Fix tool-specific parameter mismatches from LLM hallucinations
-            if tool_name == "train_baseline_models":
-                # LLM often adds 'models' parameter that doesn't exist
-                if "models" in arguments:
-                    models_val = arguments.pop("models")
-                    print(f"   ✓ Stripped invalid parameter 'models': {models_val}")
-                    print(f"   ℹ️ train_baseline_models trains all baseline models automatically")
-                # LLM often adds 'feature_columns' parameter that doesn't exist
-                if "feature_columns" in arguments:
-                    feature_cols = arguments.pop("feature_columns")
-                    print(f"   ✓ Stripped invalid parameter 'feature_columns': {feature_cols}")
-                    print(f"   ℹ️ train_baseline_models uses all numeric columns automatically")
-            
-            if tool_name == "generate_model_report":
-                # LLM uses 'file_path' instead of 'test_data_path'
-                if "file_path" in arguments and "test_data_path" not in arguments:
-                    arguments["test_data_path"] = arguments.pop("file_path")
-                    print(f"   ✓ Parameter remapped: file_path → test_data_path")
-            
-            if tool_name == "detect_model_issues":
-                # LLM adds invalid split parameters
-                for invalid_param in ["train_target_path", "test_target_path"]:
-                    if invalid_param in arguments:
-                        val = arguments.pop(invalid_param)
-                        print(f"   ✓ Stripped invalid parameter '{invalid_param}': {val}")
-                # Ensure train_data_path is provided
-                if "train_data_path" not in arguments:
-                    print(f"   ⚠️ WARNING: detect_model_issues requires 'train_data_path' parameter")
-            
-            if tool_name == "create_statistical_features":
-                # LLM confuses this with geospatial features and adds lat_col/lon_col
-                for invalid_param in ["lat_col", "lon_col", "latitude", "longitude"]:
-                    if invalid_param in arguments:
-                        val = arguments.pop(invalid_param)
-                        print(f"   ✓ Stripped invalid parameter '{invalid_param}': {val}")
-                        print(f"   ℹ️ create_statistical_features creates row-wise stats (mean, std, min, max)")
-            
-            # 🔥 FIX: Generic parameter sanitization - strip any unknown kwargs
-            # This prevents "got an unexpected keyword argument" errors from LLM hallucinations
-            import inspect
-            try:
-                sig = inspect.signature(tool_func)
-                valid_params = set(sig.parameters.keys())
-                invalid_args = [k for k in arguments.keys() if k not in valid_params]
-                # Only strip if the function doesn't accept **kwargs
-                has_var_keyword = any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD 
-                    for p in sig.parameters.values()
-                )
-                if invalid_args and not has_var_keyword:
-                    for invalid_param in invalid_args:
-                        val = arguments.pop(invalid_param)
-                        print(f"   ✓ Stripped hallucinated parameter '{invalid_param}': {val}")
-                    print(f"   ℹ️ Valid parameters for {tool_name}: {list(valid_params)}")
-            except (ValueError, TypeError):
-                pass  # Can't inspect, skip validation
-            
-            # General parameter corrections for common LLM hallucinations
-            if "output" in arguments and "output_path" not in arguments:
-                # Many tools use 'output_path' but LLM uses 'output'
-                arguments["output_path"] = arguments.pop("output")
-            
-            # Fix "None" string being passed as actual None
-            for key, value in list(arguments.items()):
-                if isinstance(value, str) and value.lower() in ["none", "null", "undefined"]:
-                    arguments[key] = None
-            
-            # Log final parameters before execution
+            arguments = self._sanitize_arguments(tool_name, arguments)
             print(f"   📋 Final parameters: {list(arguments.keys())}")
             
             result = tool_func(**arguments)
@@ -2481,10 +2417,6 @@ You receive quality reports from EDA agent and deliver clean data to modeling ag
             })
         
         return json.dumps(summary, indent=2)
-    
-    def _format_tool_result(self, tool_result: Dict[str, Any]) -> str:
-        """Format tool result for LLM consumption (alias for summarize)."""
-        return self._summarize_tool_result(tool_result)
     
     def _compress_tools_registry(self, agent_name: str = None) -> List[Dict]:
         """
@@ -2702,7 +2634,6 @@ You receive quality reports from EDA agent and deliver clean data to modeling ag
         - Function: tool_name(arg1="value", arg2="value")
         - Markdown: ```json {...} ```
         """
-        import re
         tool_calls = []
         
         # Pattern 1: JSON blocks (most reliable)
@@ -3277,12 +3208,6 @@ You receive quality reports from EDA agent and deliver clean data to modeling ag
             current_agent = None
             tools_to_use = self._compress_tools_registry(agent_name="general_agent")
         
-        # For Gemini, use the existing model without tools (text-only mode)
-        # Gemini tool schema is incompatible with OpenAI/Groq format
-        # Tool execution is handled by our orchestrator, not by Gemini itself
-        gemini_chat = None
-        if self.provider == "gemini":
-            gemini_chat = self.gemini_model.start_chat(history=[])
         
         while iteration < max_iterations:
             iteration += 1
@@ -3291,65 +3216,10 @@ You receive quality reports from EDA agent and deliver clean data to modeling ag
                 # 🚀 SMART CONVERSATION PRUNING (Mistral-compatible)
                 # Keep only: system + user + last 12 exchanges (24 messages) - INCREASED FOR BETTER CONTEXT
                 # CRITICAL: Maintain valid message ordering for Mistral API
-                
-                # Helper function to get role from message (handles dict or ChatMessage object)
-                def get_role(msg):
-                    if isinstance(msg, dict):
-                        return msg.get('role', '')
-                    return getattr(msg, 'role', '')
-                
-                # Helper to check if message has tool_calls
-                def has_tool_calls(msg):
-                    if isinstance(msg, dict):
-                        return bool(msg.get('tool_calls'))
-                    return bool(getattr(msg, 'tool_calls', None))
-                
+
                 if len(messages) > 26:
-                    # Keep: system prompt [0], user query [1], last valid exchanges
-                    system_msg = messages[0]
-                    user_msg = messages[1]
-                    recent_msgs = messages[-8:]
-                    
-                    # CRITICAL: Keep complete tool call/response groups together
-                    # Mistral requires: assistant (with tool_calls) → tool responses → assistant → user
-                    cleaned_recent = []
-                    i = 0
-                    while i < len(recent_msgs):
-                        msg = recent_msgs[i]
-                        role = get_role(msg)
-                        
-                        if role == 'assistant' and has_tool_calls(msg):
-                            # This assistant has tool calls - must keep it AND all following tool responses
-                            cleaned_recent.append(msg)
-                            i += 1
-                            # Collect all consecutive tool responses
-                            while i < len(recent_msgs) and get_role(recent_msgs[i]) == 'tool':
-                                cleaned_recent.append(recent_msgs[i])
-                                i += 1
-                        elif role == 'tool':
-                            # Orphaned tool message (no preceding assistant with tool_calls) - skip it
-                            i += 1
-                        else:
-                            # Regular message (assistant without tool_calls, user, system)
-                            cleaned_recent.append(msg)
-                            i += 1
-                    
-                    # 🔥 CRITICAL FIX: Remove orphaned tool messages at the start of cleaned_recent
-                    # Mistral NEVER allows 'tool' role immediately after 'user' role
-                    while cleaned_recent and get_role(cleaned_recent[0]) == 'tool':
-                        print(f"⚠️  Removed orphaned tool message at start of pruned history")
-                        cleaned_recent.pop(0)
-                    
-                    messages = [system_msg, user_msg] + cleaned_recent
+                    messages = self._prune_messages(messages, target_col, recent=8)
                     print(f"✂️  Pruned conversation (keeping last 12 exchanges for better context preservation)")
-                    
-                    # 🎯 INJECT TARGET COLUMN REMINDER after pruning (prevent LLM from forgetting)
-                    if target_col and self.workflow_state.task_type:
-                        target_reminder = {
-                            "role": "user",
-                            "content": f"📌 REMINDER: Target column is '{target_col}' (Task: {self.workflow_state.task_type})"
-                        }
-                        messages.insert(2, target_reminder)  # Insert after system + user query
                 
                 # 🔍 Token estimation and warning
                 estimated_tokens = sum(
@@ -3357,39 +3227,7 @@ You receive quality reports from EDA agent and deliver clean data to modeling ag
                     for m in messages
                 )
                 if estimated_tokens > 15000:
-                    # Emergency pruning - keep only last 8 exchanges
-                    system_msg = messages[0]
-                    user_msg = messages[1]
-                    recent_msgs = messages[-16:]
-                    
-                    # CRITICAL: Keep complete tool call/response groups together
-                    cleaned_recent = []
-                    i = 0
-                    while i < len(recent_msgs):
-                        msg = recent_msgs[i]
-                        role = get_role(msg)
-                        
-                        if role == 'assistant' and has_tool_calls(msg):
-                            # Keep assistant with tool calls AND all its tool responses
-                            cleaned_recent.append(msg)
-                            i += 1
-                            while i < len(recent_msgs) and get_role(recent_msgs[i]) == 'tool':
-                                cleaned_recent.append(recent_msgs[i])
-                                i += 1
-                        elif role == 'tool':
-                            # Skip orphaned tool message
-                            i += 1
-                        else:
-                            cleaned_recent.append(msg)
-                            i += 1
-                    
-                    # 🔥 CRITICAL FIX: Remove orphaned tool messages at the start of cleaned_recent
-                    # Mistral NEVER allows 'tool' role immediately after 'user' role
-                    while cleaned_recent and get_role(cleaned_recent[0]) == 'tool':
-                        print(f"⚠️  Removed orphaned tool message at start of emergency pruned history")
-                        cleaned_recent.pop(0)
-                    
-                    messages = [system_msg, user_msg] + cleaned_recent
+                    messages = self._prune_messages(messages, target_col, recent=16)
                     print(f"⚠️  Emergency pruning (conversation > 15K tokens, keeping last 8 exchanges)")
                 
                 # 💰 Token budget management (TPM limit)
@@ -3457,193 +3295,22 @@ You receive quality reports from EDA agent and deliver clean data to modeling ag
                     messages = validated_messages
                     print(f"✅ Message order validation complete: {len(messages)} messages")
                 
-                # Call LLM with function calling (provider-specific)
-                if self.provider == "mistral":
-                    try:
-                        # Support both new SDK (v1.x) and old SDK (v0.x)
-                        if hasattr(self.mistral_client, 'chat') and hasattr(self.mistral_client.chat, 'complete'):
-                            # New SDK (v1.x)
-                            response = self.mistral_client.chat.complete(
-                                model=self.model,
-                                messages=messages,
-                                tools=tools_to_use,
-                                tool_choice="auto",
-                                temperature=0.1,
-                                max_tokens=4096
-                            )
-                        else:
-                            # Old SDK (v0.x)
-                            response = self.mistral_client.chat(
-                                model=self.model,
-                                messages=messages,
-                                tools=tools_to_use,
-                                tool_choice="auto",
-                                temperature=0.1,
-                                max_tokens=4096
-                            )
-                        
-                        self.api_calls_made += 1
-                        self.last_api_call_time = time.time()
-                        
-                        # Track tokens used (for TPM budget management)
-                        if hasattr(response, 'usage') and response.usage:
-                            tokens_used = response.usage.total_tokens
-                            self.tokens_this_minute += tokens_used
-                            print(f"📊 Tokens: {tokens_used} this call | {self.tokens_this_minute}/{self.tpm_limit} this minute")
-                            
-                            # Emit token update for SSE streaming using session UUID
-                            if hasattr(self, 'session') and self.session:
-                                progress_manager.emit(self.session.session_id, {
-                                    'type': 'token_update',
-                                    'message': f"📊 Tokens: {tokens_used} this call | {self.tokens_this_minute}/{self.tpm_limit} this minute",
-                                    'tokens_used': tokens_used,
-                                    'tokens_this_minute': self.tokens_this_minute,
-                                    'tpm_limit': self.tpm_limit
-                                })
-                        
-                        response_message = response.choices[0].message
-                        tool_calls = response_message.tool_calls
-                        final_content = self._extract_content_text(response_message.content)
-                        
-                    except Exception as mistral_error:
-                        error_str = str(mistral_error)
-                        print(f"❌ MISTRAL ERROR: {error_str[:300]}")
-                        raise
-                
-                elif self.provider == "groq":
-                    try:
-                        response = self.groq_client.chat.completions.create(
-                            model=self.model,
-                            messages=messages,
-                            tools=tools_to_use,
-                            tool_choice="auto",
-                            parallel_tool_calls=False,  # Disable parallel calls to prevent XML format errors
-                            temperature=0.1,  # Low temperature for consistent outputs
-                            max_tokens=4096
-                        )
-                        
-                        self.api_calls_made += 1
-                        self.last_api_call_time = time.time()
-                        
-                        # Track tokens used (for TPM budget management)
-                        if hasattr(response, 'usage') and response.usage:
-                            tokens_used = response.usage.total_tokens
-                            self.tokens_this_minute += tokens_used
-                            print(f"📊 Tokens: {tokens_used} this call | {self.tokens_this_minute}/{self.tpm_limit} this minute")
-                            
-                            # Emit token update for SSE streaming using session UUID
-                            if hasattr(self, 'session') and self.session:
-                                progress_manager.emit(self.session.session_id, {
-                                    'type': 'token_update',
-                                    'message': f"📊 Tokens: {tokens_used} this call | {self.tokens_this_minute}/{self.tpm_limit} this minute",
-                                    'tokens_used': tokens_used,
-                                    'tokens_this_minute': self.tokens_this_minute,
-                                    'tpm_limit': self.tpm_limit
-                                })
-                        
-                        response_message = response.choices[0].message
-                        tool_calls = response_message.tool_calls
-                        final_content = self._extract_content_text(response_message.content)
-                        
-                    except Exception as groq_error:
-                        # Check if it's a rate limit error (429)
-                        error_str = str(groq_error)
-                        if "rate_limit" in error_str.lower() or "429" in error_str:
-                            # Parse retry delay from error message if available
-                            retry_delay = 60  # Default to 60s for TPM limit
-                            
-                            # Try to extract retry delay from error
-                            import re
-                            delay_match = re.search(r'retry.*?(\d+).*?second', error_str, re.IGNORECASE)
-                            if delay_match:
-                                retry_delay = int(delay_match.group(1))
-                            elif "tokens per minute" in error_str or "TPM" in error_str:
-                                retry_delay = 60
-                            elif "tokens per day" in error_str or "TPD" in error_str:
-                                # Daily limit - give up immediately
-                                print(f"❌ GROQ DAILY TOKEN LIMIT EXHAUSTED (100K tokens/day)")
-                                print(f"   Your daily quota resets at UTC midnight")
-                                print(f"   Error: {error_str[:400]}")
-                                raise ValueError(f"Groq daily quota exhausted. Please wait for reset.\n{error_str[:500]}")
-                            
-                            # TPM limit - wait and retry
-                            print(f"⚠️  GROQ TPM RATE LIMIT (rolling 60s window)")
-                            print(f"   Groq uses account-wide rolling window - previous requests still count")
-                            print(f"   Waiting {retry_delay}s and retrying...")
-                            print(f"   Error: {error_str[:300]}")
-                            
-                            time.sleep(retry_delay)
-                            
-                            # Retry the request
-                            print(f"🔄 Retrying after {retry_delay}s delay...")
-                            response = self.groq_client.chat.completions.create(
-                                model=self.model,
-                                messages=messages,
-                                tools=tools_to_use,
-                                tool_choice="auto",
-                                parallel_tool_calls=False,
-                                temperature=0.1,
-                                max_tokens=4096
-                            )
-                            
-                            self.api_calls_made += 1
-                            self.last_api_call_time = time.time()
-                            
-                            # Track tokens used
-                            if hasattr(response, 'usage') and response.usage:
-                                tokens_used = response.usage.total_tokens
-                                self.tokens_this_minute += tokens_used
-                                print(f"📊 Tokens: {tokens_used} this call | {self.tokens_this_minute}/{self.tpm_limit} this minute")
-                                
-                                # Emit token update for SSE streaming using session UUID
-                                if hasattr(self, 'session') and self.session:
-                                    progress_manager.emit(self.session.session_id, {
-                                        'type': 'token_update',
-                                        'message': f"📊 Tokens: {tokens_used} this call | {self.tokens_this_minute}/{self.tpm_limit} this minute",
-                                        'tokens_used': tokens_used,
-                                        'tokens_this_minute': self.tokens_this_minute,
-                                        'tpm_limit': self.tpm_limit
-                                    })
-                            
-                            response_message = response.choices[0].message
-                            tool_calls = response_message.tool_calls
-                            final_content = self._extract_content_text(response_message.content)
-                        else:
-                            # Not a rate limit error, re-raise
-                            raise
-
-                elif self.provider in ["openai", "ollama"]:
-                    try:
-                        response = self.openai_client.chat.completions.create(
-                            model=self.model,
-                            messages=messages,
-                            tools=tools_to_use,
-                            tool_choice="auto",
-                            parallel_tool_calls=False,
-                            temperature=0.1,
-                            max_tokens=4096
-                        )
-                        self.api_calls_made += 1
-                        self.last_api_call_time = time.time()
-                        if hasattr(response, 'usage') and response.usage:
-                            tokens_used = response.usage.total_tokens
-                            self.tokens_this_minute += tokens_used
-                            print(f"📊 Tokens: {tokens_used} this call | {self.tokens_this_minute}/{self.tpm_limit} this minute")
-                            if hasattr(self, 'session') and self.session:
-                                progress_manager.emit(self.session.session_id, {
-                                    'type': 'token_update',
-                                    'message': f"📊 Tokens: {tokens_used} this call | {self.tokens_this_minute}/{self.tpm_limit} this minute",
-                                    'tokens_used': tokens_used,
-                                    'tokens_this_minute': self.tokens_this_minute,
-                                    'tpm_limit': self.tpm_limit
-                                })
-                        response_message = response.choices[0].message
-                        tool_calls = response_message.tool_calls
-                        final_content = self._extract_content_text(response_message.content)
-                    except Exception as openai_error:
-                        error_str = str(openai_error)
-                        print(f"❌ OPENAI/OLLAMA ERROR: {error_str[:300]}")
-                        raise
+                # Call LLM with function calling (unified via reasoning backend)
+                try:
+                    llm_response = self.reasoner.backend.chat_with_tools(
+                        messages, tools_to_use, tool_choice="auto"
+                    )
+                    self.api_calls_made += 1
+                    self.last_api_call_time = time.time()
+                    if llm_response.tokens_used:
+                        self._track_tokens(llm_response.tokens_used)
+                    tool_calls = llm_response.tool_calls
+                    final_content = self._extract_content_text(llm_response.content)
+                    response_message = llm_response.raw_message
+                except Exception as llm_error:
+                    error_str = str(llm_error)
+                    print(f"❌ LLM ERROR ({self.provider}): {error_str[:300]}")
+                    raise
 
                 # Check if done (no tool calls)
                 if not tool_calls:
@@ -3660,14 +3327,11 @@ You receive quality reports from EDA agent and deliver clean data to modeling ag
                         summary_text = enhanced_summary["text"]
                         
                         # 🧹 POST-PROCESS: Light cleanup only
-                        import re
-                        
                         # Clean excessive whitespace only
                         summary_text = re.sub(r'\n\n\n+', '\n\n', summary_text)
                         summary_text = summary_text.strip()
                         
                         metrics_data = enhanced_summary.get("metrics", {})
-                        artifacts_data = enhanced_summary.get("artifacts", {})
                         artifacts_data = enhanced_summary.get("artifacts", {})
                         plots_data = enhanced_summary.get("plots", [])
                         print(f"✅ Enhanced summary generated with {len(plots_data)} plots, {len(metrics_data)} metrics")
@@ -3716,217 +3380,153 @@ You receive quality reports from EDA agent and deliver clean data to modeling ag
                     
                     return result
                 
-                # Execute tool calls (provider-specific format)
-                if self.provider in ["groq", "mistral", "openai", "ollama"]:
-                    messages.append(response_message)
+                # Append assistant turn to message history
+                self.reasoner.backend.append_assistant_message(messages, llm_response)
                 
-                # 🚀 PARALLEL EXECUTION: Detect multiple independent tool calls
-                # ⚠️ DISABLED FOR STABILITY - Parallel execution causes race conditions and OOM errors
-                # Re-enable only after implementing proper request isolation per user
-                if len(tool_calls) > 1 and False:  # Disabled with "and False"
-                    print(f"🚀 Detected {len(tool_calls)} tool calls - attempting parallel execution")
-                    
-                    # Extract tool executions with proper weight classification
-                    tool_executions = []
-                    heavy_tools = []
-                    for idx, tc in enumerate(tool_calls):
-                        if self.provider in ["groq", "mistral", "openai", "ollama"]:
-                            tool_name = tc.function.name
-                            tool_args_raw = tc.function.arguments
-                            # Sanitize tool name
-                            import re
-                            tool_name = re.sub(r'[^\x00-\x7F]+', '', str(tool_name))
-                            match = re.search(r'([a-z_][a-z0-9_]*)', tool_name, re.IGNORECASE)
-                            if match:
-                                tool_name = match.group(1)
-                            
-                            if tool_name in self.tool_functions:
-                                tool_args = json.loads(tool_args_raw)
-                                weight = TOOL_WEIGHTS.get(tool_name, ToolWeight.MEDIUM)
-                                
-                                # Track heavy tools
-                                if weight == ToolWeight.HEAVY:
-                                    heavy_tools.append(tool_name)
-                                
-                                tool_executions.append(ToolExecution(
-                                    tool_name=tool_name,
-                                    arguments=tool_args,
-                                    weight=weight,
-                                    dependencies=set(),
-                                    execution_id=f"{tool_name}_{idx}"
-                                ))
-                        elif self.provider == "gemini":
-                            tool_name = tc.name
-                            tool_args = {key: value for key, value in tc.args.items()}
-                            if tool_name in self.tool_functions:
-                                weight = TOOL_WEIGHTS.get(tool_name, ToolWeight.MEDIUM)
-                                
-                                # Track heavy tools
-                                if weight == ToolWeight.HEAVY:
-                                    heavy_tools.append(tool_name)
-                                
-                                tool_executions.append(ToolExecution(
-                                    tool_name=tool_name,
-                                    arguments=tool_args,
-                                    weight=weight,
-                                    dependencies=set(),
-                                    execution_id=f"{tool_name}_{idx}"
-                                ))
-                    
-                    # ⚠️ CRITICAL: Prevent multiple heavy tools from running in parallel
-                    if len(heavy_tools) > 1:
-                        print(f"⚠️ Multiple HEAVY tools detected: {heavy_tools}")
-                        print(f"   These will run SEQUENTIALLY to prevent resource exhaustion")
-                        print(f"   Heavy tools: {', '.join(heavy_tools)}")
-                        # Fall through to sequential execution
-                    elif len(tool_executions) > 1 and len(heavy_tools) <= 1 and self.parallel_executor is not None:
-                        try:
-                            results = asyncio.run(self.parallel_executor.execute_all(
-                                tool_executions=tool_executions,
-                                tool_executor=self._execute_tool_sync,
-                                progress_callback=self._async_progress_callback
-                            ))
-                            
-                            print(f"✓ Parallel execution completed: {len(results)} tools")
-                            
-                            # Add results to messages and workflow history
-                            for tool_exec, tool_result in zip(tool_executions, results):
-                                tool_name = tool_exec.tool_name
-                                tool_args = tool_exec.arguments
-                                tool_call_id = tool_exec.execution_id
-                                
-                                # Save checkpoint
-                                if tool_result.get("success", True):
-                                    session_id = self.http_session_key or "default"
-                                    self.recovery_manager.checkpoint_manager.save_checkpoint(
-                                        session_id=session_id,
-                                        workflow_state={
-                                            'iteration': iteration,
-                                            'workflow_history': workflow_history,
-                                            'current_file': file_path,
-                                            'task_description': task_description,
-                                            'target_col': target_col
-                                        },
-                                        last_tool=tool_name,
-                                        iteration=iteration
-                                    )
-                                
-                                # Track in workflow
-                                workflow_history.append({
-                                    "iteration": iteration,
-                                    "tool": tool_name,
-                                    "arguments": tool_args,
-                                    "result": tool_result
-                                })
-                                
-                                # Update workflow state
-                                self._update_workflow_state(tool_name, tool_result)
-                                
-                                # Add to messages with compression
-                                clean_tool_result = self._make_json_serializable(tool_result)
-                                compressed_result = self._compress_tool_result(tool_name, clean_tool_result)
-                                
-                                if self.provider in ["mistral", "groq", "openai", "ollama"]:
-                                    messages.append({
-                                        "role": "tool",
-                                        "tool_call_id": tool_call_id,
-                                        "name": tool_name,
-                                        "content": json.dumps(compressed_result)
-                                    })
-                                elif self.provider == "gemini":
-                                    messages.append({
-                                        "role": "tool",
-                                        "name": tool_name,
-                                        "content": json.dumps(compressed_result)
-                                    })
+                # 🎯 COMPREHENSIVE INTENT DETECTION SYSTEM (computed once per iteration)
+                # Detect user's actual intent to prevent running full pipeline for partial tasks
+                task_lower = task_description.lower()
 
-                            # Skip sequential execution
-                            continue
-                            
-                        except Exception as e:
-                            print(f"⚠️ Parallel execution failed: {e}")
-                            print("   Falling back to sequential execution")
-                
-                # Sequential execution (fallback or single tool)
+                # Define intent keywords
+                visualization_keywords = ["plot", "graph", "visualiz", "dashboard", "chart", "show", "display", "create", "generate"]
+                cleaning_keywords = ["clean", "remove missing", "handle missing", "fill missing", "impute"]
+                feature_eng_keywords = ["feature", "engineer", "create features", "add features", "extract features", "time-based"]
+                profiling_keywords = ["profile", "explore", "understand", "summarize", "describe", "report", "analysis", "overview", "insights"]
+                ml_training_keywords = ["train", "model", "predict", "forecast", "classification", "regression", "tune", "optimize", "best model"]
+
+                wants_visualization = any(kw in task_lower for kw in visualization_keywords)
+                wants_cleaning = any(kw in task_lower for kw in cleaning_keywords)
+                wants_feature_eng = any(kw in task_lower for kw in feature_eng_keywords)
+                wants_profiling = any(kw in task_lower for kw in profiling_keywords)
+                wants_ml_training = any(kw in task_lower for kw in ml_training_keywords)
+
+                # Negation detection - "without", "no", "don't", "skip"
+                has_negation = any(neg in task_lower for neg in ["without", "no train", "don't train", "skip train", "no model"])
+
+                intent_count = sum([wants_visualization, wants_cleaning, wants_feature_eng, wants_profiling, wants_ml_training])
+                is_multi_intent = intent_count > 1
+
+                # 🔥 CRITICAL: ML training ALWAYS needs full pipeline + visualization
+                if wants_ml_training and not has_negation:
+                    user_intent = "FULL_ML_PIPELINE"
+                    allowed_tool_categories = ["all"]
+                elif is_multi_intent and not wants_ml_training:
+                    user_intent = "MULTI_INTENT"
+                    allowed_tool_categories = []
+                    if wants_profiling:
+                        allowed_tool_categories.append("profiling")
+                    if wants_cleaning:
+                        allowed_tool_categories.extend(["profiling", "cleaning"])
+                    if wants_feature_eng:
+                        allowed_tool_categories.extend(["profiling", "cleaning", "feature_engineering"])
+                    if wants_visualization:
+                        allowed_tool_categories.append("visualization")
+                    allowed_tool_categories = list(set(allowed_tool_categories))
+                elif wants_visualization and not wants_ml_training:
+                    user_intent = "VISUALIZATION_ONLY"
+                    allowed_tool_categories = ["visualization"]
+                elif wants_cleaning and not wants_ml_training:
+                    user_intent = "CLEANING_ONLY"
+                    allowed_tool_categories = ["profiling", "cleaning"]
+                elif wants_feature_eng and not wants_ml_training:
+                    user_intent = "FEATURE_ENGINEERING_ONLY"
+                    allowed_tool_categories = ["profiling", "cleaning", "feature_engineering"]
+                elif wants_profiling and not wants_ml_training:
+                    user_intent = "EXPLORATORY_ANALYSIS"
+                    allowed_tool_categories = ["profiling", "visualization"]
+                else:
+                    user_intent = "FULL_ML_PIPELINE"
+                    allowed_tool_categories = ["all"]
+
+                tool_categories = {
+                    "profiling": ["profile_dataset", "detect_data_quality_issues", "analyze_correlations", "get_smart_summary"],
+                    "cleaning": ["clean_missing_values", "handle_outliers", "fix_data_types", "force_numeric_conversion", "smart_type_inference"],
+                    "feature_engineering": ["create_time_features", "encode_categorical", "create_interaction_features",
+                                           "create_aggregation_features", "auto_feature_engineering", "create_ratio_features",
+                                           "create_statistical_features", "create_log_features", "create_binned_features"],
+                    "ml_training": ["train_baseline_models", "hyperparameter_tuning", "perform_cross_validation",
+                                   "auto_ml_pipeline", "train_ensemble_models"],
+                    "visualization": ["generate_interactive_scatter", "generate_interactive_histogram",
+                                    "generate_interactive_correlation_heatmap", "generate_interactive_box_plots",
+                                    "generate_interactive_time_series", "generate_plotly_dashboard",
+                                    "generate_eda_plots", "generate_all_plots", "generate_data_quality_plots"]
+                }
+
+                # Sequential execution
                 for tool_call in tool_calls:
-                    # Extract tool name and args (provider-specific)
-                    if self.provider in ["groq", "mistral", "openai", "ollama"]:
-                        tool_name = tool_call.function.name
-                        tool_args = json.loads(tool_call.function.arguments)
-                        tool_call_id = tool_call.id
+                    # Unified ToolCall extraction (provider-agnostic)
+                    tool_name = tool_call.name
+                    tool_args = tool_call.arguments  # already parsed dict
+                    tool_call_id = tool_call.id
+
+                    # Sanitize tool_name (remove any non-ASCII or prefix garbage)
+                    tool_name_cleaned = re.sub(r'[^\x00-\x7F]+', '', str(tool_name))
+                    match = re.search(r'([a-z_][a-z0-9_]*)', tool_name_cleaned, re.IGNORECASE)
+                    if match:
+                        tool_name = match.group(1)
+
+                    # Validate tool exists before execution
+                    if tool_name not in self.tool_functions:
+                        print(f"⚠️  INVALID TOOL NAME: '{tool_name}' (original: {tool_call.name})")
+                        print(f"   Available tools: {', '.join(list(self.tool_functions.keys())[:10])}...")
                         
-                        # CRITICAL FIX 1: Sanitize tool_name (remove any non-ASCII or prefix garbage)
-                        import re
-                        # Remove any non-ASCII characters and leading garbage
-                        tool_name_cleaned = re.sub(r'[^\x00-\x7F]+', '', str(tool_name))
-                        # Extract just the alphanumeric_underscore pattern
-                        match = re.search(r'([a-z_][a-z0-9_]*)', tool_name_cleaned, re.IGNORECASE)
-                        if match:
-                            tool_name = match.group(1)
+                        # Explicit mappings for common LLM hallucinations
+                        tool_name_mappings = {
+                            "drop_columns": "execute_python_code",  # No drop_columns tool, use code
+                            "select_columns": "execute_python_code",  # No select_columns tool, use code
+                            "rename_columns": "execute_python_code",  # No rename_columns tool, use code
+                            "create_geospatial_features": "create_interaction_features",  # No geospatial tool, use interaction features
+                            "encode_categorical_variables": "encode_categorical",
+                            "train_model": "train_baseline_models",
+                            "train_models": "train_baseline_models",
+                            "baseline_models": "train_baseline_models",
+                            "tune_hyperparameters": "hyperparameter_tuning",
+                            "hyperparameter_search": "hyperparameter_tuning",
+                        }
                         
-                        # CRITICAL FIX 2: Validate tool exists before execution
-                        if tool_name not in self.tool_functions:
-                            print(f"⚠️  INVALID TOOL NAME: '{tool_name}' (original: {tool_call.function.name})")
-                            print(f"   Available tools: {', '.join(list(self.tool_functions.keys())[:10])}...")
-                            
-                            # Explicit mappings for common LLM hallucinations
-                            tool_name_mappings = {
-                                "drop_columns": "execute_python_code",  # No drop_columns tool, use code
-                                "select_columns": "execute_python_code",  # No select_columns tool, use code
-                                "rename_columns": "execute_python_code",  # No rename_columns tool, use code
-                                "create_geospatial_features": "create_interaction_features",  # No geospatial tool, use interaction features
-                                "encode_categorical_variables": "encode_categorical",
-                                "train_model": "train_baseline_models",
-                                "train_models": "train_baseline_models",
-                                "baseline_models": "train_baseline_models",
-                                "tune_hyperparameters": "hyperparameter_tuning",
-                                "hyperparameter_search": "hyperparameter_tuning",
-                            }
-                            
-                            if tool_name in tool_name_mappings:
-                                mapped_tool = tool_name_mappings[tool_name]
-                                if mapped_tool == "execute_python_code":
-                                    print(f"   ✓ Tool '{tool_name}' not available - LLM should use execute_python_code instead")
-                                    # Skip and let LLM handle with code
-                                    messages.append({
-                                        "role": "tool",
-                                        "tool_call_id": tool_call_id,
-                                        "name": tool_name,
-                                        "content": json.dumps({
-                                            "error": f"Tool '{tool_name}' does not exist",
-                                            "hint": "Use execute_python_code with pandas to perform this operation. Example: df.drop(columns=['col1', 'col2'])"
-                                        })
+                        if tool_name in tool_name_mappings:
+                            mapped_tool = tool_name_mappings[tool_name]
+                            if mapped_tool == "execute_python_code":
+                                print(f"   ✓ Tool '{tool_name}' not available - LLM should use execute_python_code instead")
+                                # Skip and let LLM handle with code
+                                messages.append({
+                                    "role": "tool",
+                                    "tool_call_id": tool_call_id,
+                                    "name": tool_name,
+                                    "content": json.dumps({
+                                        "error": f"Tool '{tool_name}' does not exist",
+                                        "hint": "Use execute_python_code with pandas to perform this operation. Example: df.drop(columns=['col1', 'col2'])"
                                     })
-                                    continue
-                                else:
-                                    tool_name = mapped_tool
-                                    print(f"   ✓ Mapped to: {tool_name}")
+                                })
+                                continue
                             else:
-                                # Try fuzzy matching to recover
-                                from difflib import get_close_matches
-                                close_matches = get_close_matches(tool_name, self.tool_functions.keys(), n=1, cutoff=0.6)
-                                if close_matches:
-                                    tool_name = close_matches[0]
-                                    print(f"   ✓ Recovered using fuzzy match: {tool_name}")
-                                else:
-                                    print(f"   ❌ Cannot recover tool name, skipping")
-                                    messages.append({
-                                        "role": "tool",
-                                        "tool_call_id": tool_call_id,
-                                        "name": "invalid_tool",
-                                        "content": json.dumps({
-                                            "error": f"Invalid tool: {tool_call.function.name}",
-                                            "message": "Tool does not exist in registry. Available tools can be found in the tools list.",
-                                            "hint": "Check spelling and use exact tool names from the tools registry."
-                                        })
+                                tool_name = mapped_tool
+                                print(f"   ✓ Mapped to: {tool_name}")
+                        else:
+                            # Try fuzzy matching to recover
+                            from difflib import get_close_matches
+                            close_matches = get_close_matches(tool_name, self.tool_functions.keys(), n=1, cutoff=0.6)
+                            if close_matches:
+                                tool_name = close_matches[0]
+                                print(f"   ✓ Recovered using fuzzy match: {tool_name}")
+                            else:
+                                print(f"   ❌ Cannot recover tool name, skipping")
+                                messages.append({
+                                    "role": "tool",
+                                    "tool_call_id": tool_call_id,
+                                    "name": "invalid_tool",
+                                    "content": json.dumps({
+                                        "error": f"Invalid tool: {tool_call.name}",
+                                        "message": "Tool does not exist in registry. Available tools can be found in the tools list.",
+                                        "hint": "Check spelling and use exact tool names from the tools registry."
                                     })
-                                    continue
+                                })
+                                continue
                         
                         # CRITICAL FIX 3: Check for corrupted tool names (length check)
-                        if len(str(tool_call.function.name)) > 100:
+                        if len(str(tool_call.name)) > 100:
                             print(f"⚠️  CORRUPTED TOOL NAME DETECTED: {str(tool_name)[:200]}")
                             # Try to extract actual tool name from garbage
-                            import re
                             # Look for valid tool name pattern at the end
                             match = re.search(r'([a-z_]+)[\"\']?\s*$', str(tool_name), re.IGNORECASE)
                             if match:
@@ -3969,120 +3569,9 @@ You receive quality reports from EDA agent and deliver clean data to modeling ag
                                 })
                                 continue
                         
-                    elif self.provider == "gemini":
-                        tool_name = tool_call.name
-                        # Convert protobuf args to Python dict
-                        tool_args = {}
-                        for key, value in tool_call.args.items():
-                            # Handle different protobuf value types
-                            if isinstance(value, (str, int, float, bool)):
-                                tool_args[key] = value
-                            elif hasattr(value, '__iter__') and not isinstance(value, str):
-                                # Convert lists/repeated fields
-                                tool_args[key] = list(value)
-                            else:
-                                # Fallback: try to convert to string
-                                tool_args[key] = str(value)
-                        tool_call_id = f"gemini_{iteration}_{tool_name}"
-                    
                     # ⚠️ WORKFLOW STATE TRACKING: Block redundant operations
                     completed_tools = [step["tool"] for step in workflow_history]
-                    
-                    # 🎯 COMPREHENSIVE INTENT DETECTION SYSTEM
-                    # Detect user's actual intent to prevent running full pipeline for partial tasks
-                    
-                    task_lower = task_description.lower()
-                    
-                    # Define intent keywords
-                    visualization_keywords = ["plot", "graph", "visualiz", "dashboard", "chart", "show", "display", "create", "generate"]
-                    cleaning_keywords = ["clean", "remove missing", "handle missing", "fill missing", "impute"]
-                    feature_eng_keywords = ["feature", "engineer", "create features", "add features", "extract features", "time-based"]
-                    profiling_keywords = ["profile", "explore", "understand", "summarize", "describe", "report", "analysis", "overview", "insights"]
-                    ml_training_keywords = ["train", "model", "predict", "forecast", "classification", "regression", "tune", "optimize", "best model"]
-                    
-                    # Detect what user wants (can be multiple intents)
-                    wants_visualization = any(kw in task_lower for kw in visualization_keywords)
-                    wants_cleaning = any(kw in task_lower for kw in cleaning_keywords)
-                    wants_feature_eng = any(kw in task_lower for kw in feature_eng_keywords)
-                    wants_profiling = any(kw in task_lower for kw in profiling_keywords)
-                    wants_ml_training = any(kw in task_lower for kw in ml_training_keywords)
-                    
-                    # Negation detection - "without", "no", "don't", "skip"
-                    has_negation = any(neg in task_lower for neg in ["without", "no train", "don't train", "skip train", "no model"])
-                    
-                    # Count how many intents detected
-                    intent_count = sum([wants_visualization, wants_cleaning, wants_feature_eng, wants_profiling, wants_ml_training])
-                    
-                    # Multi-intent detection: "Train model + feature engineering + graphs"
-                    is_multi_intent = intent_count > 1
-                    
-                    # Determine intent type and allowed tools
-                    # 🔥 CRITICAL: ML training ALWAYS needs full pipeline + visualization
-                    if wants_ml_training and not has_negation:
-                        # Full ML pipeline - training requires EVERYTHING
-                        user_intent = "FULL_ML_PIPELINE"
-                        allowed_tool_categories = ["all"]  # Allow all tools (cleaning, features, viz, training, reports)
-                        
-                    elif is_multi_intent and not wants_ml_training:
-                        # Multi-intent WITHOUT training (e.g., "clean and visualize")
-                        user_intent = "MULTI_INTENT"
-                        allowed_tool_categories = []
-                        
-                        # Add categories based on detected intents
-                        if wants_profiling:
-                            allowed_tool_categories.append("profiling")
-                        if wants_cleaning:
-                            # Cleaning may need profiling to identify issues
-                            allowed_tool_categories.extend(["profiling", "cleaning"])
-                        if wants_feature_eng:
-                            # Feature engineering may need profiling for column info
-                            allowed_tool_categories.extend(["profiling", "cleaning", "feature_engineering"])
-                        if wants_visualization:
-                            allowed_tool_categories.append("visualization")
-                        
-                        # Remove duplicates
-                        allowed_tool_categories = list(set(allowed_tool_categories))
-                        
-                    elif wants_visualization and not wants_ml_training:
-                        # Visualization ONLY
-                        user_intent = "VISUALIZATION_ONLY"
-                        allowed_tool_categories = ["visualization"]
-                        
-                    elif wants_cleaning and not wants_ml_training:
-                        # Data cleaning ONLY
-                        user_intent = "CLEANING_ONLY"
-                        allowed_tool_categories = ["profiling", "cleaning"]
-                        
-                    elif wants_feature_eng and not wants_ml_training:
-                        # Feature engineering ONLY (may need cleaning first)
-                        user_intent = "FEATURE_ENGINEERING_ONLY"
-                        allowed_tool_categories = ["profiling", "cleaning", "feature_engineering"]
-                        
-                    elif wants_profiling and not wants_ml_training:
-                        # Exploratory analysis ONLY
-                        user_intent = "EXPLORATORY_ANALYSIS"
-                        allowed_tool_categories = ["profiling", "visualization"]
-                        
-                    else:
-                        # Default: Full pipeline if unclear
-                        user_intent = "FULL_ML_PIPELINE"
-                        allowed_tool_categories = ["all"]
-                    
-                    # Categorize tools
-                    tool_categories = {
-                        "profiling": ["profile_dataset", "detect_data_quality_issues", "analyze_correlations", "get_smart_summary"],
-                        "cleaning": ["clean_missing_values", "handle_outliers", "fix_data_types", "force_numeric_conversion", "smart_type_inference"],
-                        "feature_engineering": ["create_time_features", "encode_categorical", "create_interaction_features", 
-                                               "create_aggregation_features", "auto_feature_engineering", "create_ratio_features",
-                                               "create_statistical_features", "create_log_features", "create_binned_features"],
-                        "ml_training": ["train_baseline_models", "hyperparameter_tuning", "perform_cross_validation", 
-                                       "auto_ml_pipeline", "train_ensemble_models"],
-                        "visualization": ["generate_interactive_scatter", "generate_interactive_histogram",
-                                        "generate_interactive_correlation_heatmap", "generate_interactive_box_plots",
-                                        "generate_interactive_time_series", "generate_plotly_dashboard",
-                                        "generate_eda_plots", "generate_all_plots", "generate_data_quality_plots"]
-                    }
-                    
+
                     # Determine if tool should be blocked
                     should_block_tool = False
                     block_reason = ""
@@ -4215,20 +3704,12 @@ You receive quality reports from EDA agent and deliver clean data to modeling ag
                             "user_intent": user_intent
                         })
                         
-                        # CRITICAL: Add mock tool response to maintain message balance
-                        if self.provider in ["mistral", "groq", "openai", "ollama"]:
-                            messages.append({
-                                "role": "tool",
-                                "tool_call_id": tool_call_id,
-                                "name": tool_name,
-                                "content": json.dumps({"blocked": True, "reason": block_reason})
-                            })
-                        elif self.provider == "gemini":
-                            messages.append({
-                                "role": "tool",
-                                "name": tool_name,
-                                "content": json.dumps({"blocked": True, "reason": block_reason})
-                            })
+                        # Add mock tool response to maintain message balance
+                        messages.append(
+                            self.reasoner.backend.format_tool_result(
+                                tool_call_id, json.dumps({"blocked": True, "reason": block_reason}), tool_name
+                            )
+                        )
                         
                         messages.append(block_warning)
                         continue
@@ -4264,19 +3745,11 @@ You receive quality reports from EDA agent and deliver clean data to modeling ag
                                     )
                                 }
                                 # CRITICAL: Add mock tool response
-                                if self.provider in ["mistral", "groq", "openai", "ollama"]:
-                                    messages.append({
-                                        "role": "tool",
-                                        "tool_call_id": tool_call_id,
-                                        "name": tool_name,
-                                        "content": json.dumps({"blocked": True, "reason": "Encoding already done"})
-                                    })
-                                elif self.provider == "gemini":
-                                    messages.append({
-                                        "role": "tool",
-                                        "name": tool_name,
-                                        "content": json.dumps({"blocked": True, "reason": "Encoding already done"})
-                                    })
+                                messages.append(
+                                    self.reasoner.backend.format_tool_result(
+                                        tool_call_id, json.dumps({"blocked": True, "reason": "Encoding already done"}), tool_name
+                                    )
+                                )
                                 messages.append(block_warning)
                                 continue
                         
@@ -4296,22 +3769,14 @@ You receive quality reports from EDA agent and deliver clean data to modeling ag
                                     )
                                 }
                                 # CRITICAL: Add mock tool response
-                                if self.provider in ["mistral", "groq", "openai", "ollama"]:
-                                    messages.append({
-                                        "role": "tool",
-                                        "tool_call_id": tool_call_id,
-                                        "name": tool_name,
-                                        "content": json.dumps({"blocked": True, "reason": "Time features already extracted"})
-                                    })
-                                elif self.provider == "gemini":
-                                    messages.append({
-                                        "role": "tool",
-                                        "name": tool_name,
-                                        "content": json.dumps({"blocked": True, "reason": "Time features already extracted"})
-                                    })
+                                messages.append(
+                                    self.reasoner.backend.format_tool_result(
+                                        tool_call_id, json.dumps({"blocked": True, "reason": "Time features already extracted"}), tool_name
+                                    )
+                                )
                                 messages.append(block_warning)
                                 continue
-                    
+
                     # CRITICAL: Block create_time_features if already called for both datetime columns
                     if tool_name == "create_time_features":
                         time_feature_calls = [step for step in workflow_history if step["tool"] == "create_time_features"]
@@ -4329,22 +3794,14 @@ You receive quality reports from EDA agent and deliver clean data to modeling ag
                                 )
                             }
                             # CRITICAL: Add mock tool response
-                            if self.provider in ["mistral", "groq", "openai", "ollama"]:
-                                messages.append({
-                                    "role": "tool",
-                                    "tool_call_id": tool_call_id,
-                                    "name": tool_name,
-                                    "content": json.dumps({"blocked": True, "reason": "Time features already extracted"})
-                                })
-                            elif self.provider == "gemini":
-                                messages.append({
-                                    "role": "tool",
-                                    "name": tool_name,
-                                    "content": json.dumps({"blocked": True, "reason": "Time features already extracted"})
-                                })
+                            messages.append(
+                                self.reasoner.backend.format_tool_result(
+                                    tool_call_id, json.dumps({"blocked": True, "reason": "Time features already extracted"}), tool_name
+                                )
+                            )
                             messages.append(block_warning)
                             continue
-                    
+
                     # CRITICAL: Block encode_categorical if already completed
                     if tool_name == "encode_categorical":
                         if "encode_categorical" in completed_tools:
@@ -4361,19 +3818,11 @@ You receive quality reports from EDA agent and deliver clean data to modeling ag
                                 )
                             }
                             # CRITICAL: Add mock tool response
-                            if self.provider in ["mistral", "groq", "openai", "ollama"]:
-                                messages.append({
-                                    "role": "tool",
-                                    "tool_call_id": tool_call_id,
-                                    "name": tool_name,
-                                    "content": json.dumps({"blocked": True, "reason": "Categorical encoding already done"})
-                                })
-                            elif self.provider == "gemini":
-                                messages.append({
-                                    "role": "tool",
-                                    "name": tool_name,
-                                    "content": json.dumps({"blocked": True, "reason": "Categorical encoding already done"})
-                                })
+                            messages.append(
+                                self.reasoner.backend.format_tool_result(
+                                    tool_call_id, json.dumps({"blocked": True, "reason": "Categorical encoding already done"}), tool_name
+                                )
+                            )
                             messages.append(block_warning)
                             continue
                     
@@ -4393,19 +3842,11 @@ You receive quality reports from EDA agent and deliver clean data to modeling ag
                                 )
                             }
                             # CRITICAL: Add mock tool response
-                            if self.provider in ["mistral", "groq", "openai", "ollama"]:
-                                messages.append({
-                                    "role": "tool",
-                                    "tool_call_id": tool_call_id,
-                                    "name": tool_name,
-                                    "content": json.dumps({"blocked": True, "reason": "Type inference not needed after encoding"})
-                                })
-                            elif self.provider == "gemini":
-                                messages.append({
-                                    "role": "tool",
-                                    "name": tool_name,
-                                    "content": json.dumps({"blocked": True, "reason": "Type inference not needed after encoding"})
-                                })
+                            messages.append(
+                                self.reasoner.backend.format_tool_result(
+                                    tool_call_id, json.dumps({"blocked": True, "reason": "Type inference not needed after encoding"}), tool_name
+                                )
+                            )
                             messages.append(block_warning)
                             continue
                     
@@ -4497,26 +3938,17 @@ You receive quality reports from EDA agent and deliver clean data to modeling ag
                             
                             # CRITICAL: Add mock tool response to maintain message balance
                             # (Mistral API requires: every tool call must have a matching tool response)
-                            if self.provider in ["mistral", "groq", "openai", "ollama"]:
-                                messages.append({
-                                    "role": "tool",
-                                    "tool_call_id": tool_call_id,
-                                    "name": tool_name,
-                                    "content": json.dumps({
+                            messages.append(
+                                self.reasoner.backend.format_tool_result(
+                                    tool_call_id,
+                                    json.dumps({
                                         "blocked": True,
                                         "reason": f"Loop detected: {tool_name} called {tool_call_counter[tool_name]} times consecutively",
                                         "last_successful_file": self._get_last_successful_file(workflow_history)
-                                    })
-                                })
-                            elif self.provider == "gemini":
-                                messages.append({
-                                    "role": "tool",
-                                    "name": tool_name,
-                                    "content": json.dumps({
-                                        "blocked": True,
-                                        "reason": f"Loop detected: {tool_name} called {tool_call_counter[tool_name]} times consecutively"
-                                    })
-                                })
+                                    }),
+                                    tool_name
+                                )
+                            )
                             
                             loop_warning = {
                                 "role": "user",
@@ -4631,7 +4063,6 @@ You receive quality reports from EDA agent and deliver clean data to modeling ag
                         # Extract helpful info from common errors and add to result
                         if "Column" in error_msg and "not found" in error_msg and "Available columns:" in error_msg:
                             # Extract the column that was searched for and available columns
-                            import re
                             searched = re.search(r"Column '([^']+)' not found", error_msg)
                             available = re.search(r"Available columns: (.+?)(?:\n|$)", error_msg)
                             if searched and available:
@@ -4709,64 +4140,26 @@ You receive quality reports from EDA agent and deliver clean data to modeling ag
                     # 🗂️ UPDATE WORKFLOW STATE (reduces need to send full history to LLM)
                     self._update_workflow_state(tool_name, tool_result)
                     
-                    # ⚡ CRITICAL FIX: Add tool result back to messages so LLM sees it in next iteration!
-                    if self.provider in ["mistral", "groq", "openai", "ollama"]:
-                        # For Mistral/Groq, add tool message with the result
-                        # **COMPRESS RESULT** for small context models
-                        clean_tool_result = self._make_json_serializable(tool_result)
-                        
-                        # Smart compression: Keep only what LLM needs for next decision
-                        compressed_result = self._compress_tool_result(tool_name, clean_tool_result)
-                        tool_response_content = json.dumps(compressed_result)
-                        
-                        # If tool failed, prepend ERROR indicator to make it obvious
-                        if not tool_result.get("success", True):
-                            error_msg = tool_result.get("error", "Unknown error")
-                            suggestion = tool_result.get("suggestion", "")
-                            
-                            # Create VERY EXPLICIT error message
-                            tool_response_content = json.dumps({
-                                "❌ TOOL_FAILED": True,
-                                "tool_name": tool_name,
-                                "error": error_msg,
-                                "suggestion": suggestion,
-                                "⚠️ ACTION_REQUIRED": f"RETRY {tool_name} with corrected parameters. Do NOT call other tools first!",
-                                "💡 HINT": suggestion if suggestion else "Check error message for details"
-                            })
-                        
-                        messages.append({
-                            "role": "tool",
-                            "tool_call_id": tool_call_id,
-                            "name": tool_name,
-                            "content": tool_response_content
+                    # ⚡ Add tool result back to messages so LLM sees it in next iteration
+                    clean_tool_result = self._make_json_serializable(tool_result)
+                    compressed_result = self._compress_tool_result(tool_name, clean_tool_result)
+                    tool_response_content = json.dumps(compressed_result)
+
+                    if not tool_result.get("success", True):
+                        error_msg = tool_result.get("error", "Unknown error")
+                        suggestion = tool_result.get("suggestion", "")
+                        tool_response_content = json.dumps({
+                            "❌ TOOL_FAILED": True,
+                            "tool_name": tool_name,
+                            "error": error_msg,
+                            "suggestion": suggestion,
+                            "⚠️ ACTION_REQUIRED": f"RETRY {tool_name} with corrected parameters. Do NOT call other tools first!",
+                            "💡 HINT": suggestion if suggestion else "Check error message for details",
                         })
-                    
-                    elif self.provider == "gemini":
-                        # For Gemini, add to messages for history tracking
-                        # Gemini uses function responses differently but we still track
-                        # Clean tool_result to make it JSON-serializable
-                        clean_tool_result = self._make_json_serializable(tool_result)
-                        tool_response_content = json.dumps(clean_tool_result)
-                        
-                        # If tool failed, make error VERY explicit
-                        if not tool_result.get("success", True):
-                            error_msg = tool_result.get("error", "Unknown error")
-                            suggestion = tool_result.get("suggestion", "")
-                            
-                            tool_response_content = json.dumps({
-                                "❌ TOOL_FAILED": True,
-                                "tool_name": tool_name,
-                                "error": error_msg,
-                                "suggestion": suggestion,
-                                "⚠️ ACTION_REQUIRED": f"RETRY {tool_name} with corrected parameters",
-                                "💡 HINT": suggestion if suggestion else "Check error message"
-                            })
-                        
-                        messages.append({
-                            "role": "tool",
-                            "name": tool_name,
-                            "content": tool_response_content
-                        })
+
+                    messages.append(
+                        self.reasoner.backend.format_tool_result(tool_call_id, tool_response_content, tool_name)
+                    )
                     
                     # Debug: Check if training completed
                     if tool_name == "train_baseline_models":
@@ -4801,7 +4194,6 @@ You receive quality reports from EDA agent and deliver clean data to modeling ag
                     
                     retry_delay = 10
                     if "retry after" in error_str.lower():
-                        import re
                         match = re.search(r'retry after (\d+)', error_str.lower())
                         if match:
                             retry_delay = min(int(match.group(1)) + 2, 15)

@@ -2,21 +2,22 @@
 Command Line Interface for Data Science Copilot
 """
 
+import json
+import os
+import sys
+from pathlib import Path
+
 import typer
+from rich import print as rprint
 from rich.console import Console
-from rich.table import Table
 from rich.panel import Panel
 from rich.progress import Progress, SpinnerColumn, TextColumn
-from rich import print as rprint
-from pathlib import Path
-import json
-import sys
-import os
+from rich.table import Table
 
 # Add src to path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__)))
 
-from orchestrator import DataScienceCopilot
+from .orchestrator import DataScienceCopilot
 
 app = typer.Typer(
     name="datascience-copilot",
@@ -158,7 +159,7 @@ def profile(
     Example:
         python cli.py profile data.csv
     """
-    from tools.data_profiling import profile_dataset, detect_data_quality_issues
+    from tools.data_profiling import detect_data_quality_issues, profile_dataset
     
     console.print(f"\n📊 [bold]Profiling:[/bold] {file_path}\n")
     

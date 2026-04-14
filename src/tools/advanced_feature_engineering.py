@@ -541,47 +541,60 @@ def engineer_text_features(
     }
 
 
+SUGGESTIONS_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "suggestions": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "description": {"type": "string"},
+                    "code": {"type": "string"},
+                    "reasoning": {"type": "string"},
+                },
+            },
+        }
+    },
+}
+
+
 def auto_feature_engineering(
     file_path: str,
     target_col: str,
-    groq_api_key: Optional[str] = None,
     max_suggestions: int = 10,
     implement_top_k: int = 5,
-    output_path: Optional[str] = None
+    output_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Use LLM (Groq or Gemini) to automatically generate and implement feature engineering ideas.
-    
+    Use LLM to automatically generate and implement feature engineering ideas.
+
     Args:
         file_path: Path to dataset
         target_col: Target column name
-        groq_api_key: Groq API key (optional - will try to use environment variable or Gemini)
         max_suggestions: Maximum number of feature suggestions to generate
         implement_top_k: Number of top suggestions to implement
         output_path: Path to save dataset with new features
-        
+
     Returns:
         Dictionary with feature suggestions and implementation results
     """
-    import os
-    
     # Validation
     validate_file_exists(file_path)
     validate_file_format(file_path)
-    
+
     # Load data
     df = load_dataframe(file_path)
     validate_dataframe(df)
     validate_column_exists(df, target_col)
-    
+
     # Get dataset summary
     numeric_cols = get_numeric_columns(df)
     categorical_cols = get_categorical_columns(df)
-    
-    # Sample data for analysis
+
     sample_df = df.head(5)
-    
-    # Create prompt for LLM
+
     prompt = f"""You are a data science expert. Analyze this dataset and suggest {max_suggestions} creative feature engineering ideas.
 
 Dataset Overview:
@@ -610,79 +623,13 @@ Format your response as JSON:
   ]
 }}
 """
-    
-    print("🤖 Asking LLM for feature engineering suggestions...")
-    
-    # Try multiple LLM providers in order of preference
-    llm_response = None
-    
-    # Try Groq first if API key provided
-    if groq_api_key or os.getenv("GROQ_API_KEY"):
-        try:
-            from groq import Groq
-            api_key = groq_api_key or os.getenv("GROQ_API_KEY")
-            client = Groq(api_key=api_key)
-            response = client.chat.completions.create(
-                model="llama-3.3-70b-versatile",
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0.7,
-                max_tokens=2000
-            )
-            llm_response = response.choices[0].message.content
-            print("   ✓ Using Groq LLM")
-        except Exception as e:
-            print(f"   ⚠️ Groq failed: {str(e)}, trying Gemini...")
-    
-    # Try Gemini if Groq failed or not available
-    if not llm_response and os.getenv("GEMINI_API_KEY"):
-        try:
-            import google.generativeai as genai
-            genai.configure(api_key=os.getenv("GEMINI_API_KEY"))
-            model = genai.GenerativeModel('gemini-2.0-flash-exp')
-            response = model.generate_content(prompt)
-            llm_response = response.text
-            print("   ✓ Using Gemini LLM")
-        except Exception as e:
-            print(f"   ⚠️ Gemini failed: {str(e)}")
-    
-    # Try OpenAI if Groq and Gemini failed or not available
-    if not llm_response and (os.getenv("OPENAI_API_KEY") or os.getenv("LLM_PROVIDER") in ["ollama", "openai"]):
-        try:
-            from openai import OpenAI
-            if os.getenv("LLM_PROVIDER") == "ollama":
-                base_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
-                client = OpenAI(base_url=base_url, api_key="ollama")
-                model_name = os.getenv("OLLAMA_MODEL", "llama3.1")
-            else:
-                client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
-                model_name = os.getenv("OPENAI_MODEL", "gpt-4o")
-            response = client.chat.completions.create(
-                model=model_name,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0.7,
-                max_tokens=2000
-            )
-            llm_response = response.choices[0].message.content
-            print(f"   ✓ Using OpenAI/Ollama LLM ({model_name})")
-        except Exception as e:
-            print(f"   ⚠️ OpenAI/Ollama failed: {str(e)}")
 
-    if not llm_response:
-        return {
-            "status": "error",
-            "message": "No LLM API key available. Set GROQ_API_KEY, GEMINI_API_KEY, or OPENAI_API_KEY, or use LLM_PROVIDER=ollama."
-        }
-    
+    print("🤖 Asking LLM for feature engineering suggestions...")
+
     try:
-        # Parse JSON response
-        import json
-        # Extract JSON from response (might be wrapped in markdown code blocks)
-        if "```json" in llm_response:
-            llm_response = llm_response.split("```json")[1].split("```")[0].strip()
-        elif "```" in llm_response:
-            llm_response = llm_response.split("```")[1].split("```")[0].strip()
-        
-        suggestions = json.loads(llm_response)
+        from ..reasoning import get_reasoner
+        reasoner = get_reasoner()
+        suggestions = reasoner.backend.generate_structured(prompt, SUGGESTIONS_SCHEMA)
         
         # Implement top K suggestions
         df_new = df.clone()

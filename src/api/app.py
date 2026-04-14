@@ -992,71 +992,37 @@ async def chat(request: ChatRequest) -> JSONResponse:
         user_messages = [msg for msg in request.messages if msg.role == "user"]
         if not user_messages:
             raise HTTPException(status_code=400, detail="No user message found")
-        
-        latest_message = user_messages[-1].content
-        
-        # Check for API key
-        api_key = os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
-        if not api_key:
-            raise HTTPException(
-                status_code=500,
-                detail="GOOGLE_API_KEY or GEMINI_API_KEY not configured. Please set the environment variable."
-            )
-        
-        # Use Google Gemini API
-        import google.generativeai as genai
-        
-        logger.info(f"Configuring Gemini with API key (length: {len(api_key)})")
-        genai.configure(api_key=api_key)
-        
-        # Safety settings for data science content
-        safety_settings = [
-            {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},
-            {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"},
-            {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE"},
-            {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"},
-        ]
-        
-        # Initialize Gemini model (system_instruction not supported in this SDK version)
-        model = genai.GenerativeModel(
-            model_name=os.getenv("GEMINI_MODEL", "gemini-2.5-flash-lite"),
-            generation_config={"temperature": 0.7},
-            safety_settings=safety_settings
+
+        system_prompt = (
+            "You are a Senior Data Science Autonomous Agent. You help users with "
+            "end-to-end machine learning, data profiling, visualization, and strategic "
+            "insights. Use a professional, technical yet accessible tone. Provide code "
+            "snippets in Python if requested."
         )
-        
-        # System message will be prepended to first user message
-        system_msg = "You are a Senior Data Science Autonomous Agent. You help users with end-to-end machine learning, data profiling, visualization, and strategic insights. Use a professional, technical yet accessible tone. Provide code snippets in Python if requested. You have access to tools for data analysis, ML training, visualization, and more.\\n\\n"
-        
-        # Convert messages to Gemini format (exclude system message, just conversation)
-        chat_history = []
-        first_user_msg = True
-        for msg in request.messages[:-1]:  # Exclude the latest message
-            content = msg.content
-            # Prepend system instruction to first user message
-            if first_user_msg and msg.role == "user":
-                content = system_msg + content
-                first_user_msg = False
-            chat_history.append({
-                "role": "user" if msg.role == "user" else "model",
-                "parts": [content]
-            })
-        
-        # Start chat with history
-        chat = model.start_chat(history=chat_history)
-        
-        # Send the latest message
-        response = chat.send_message(latest_message)
-        
-        assistant_message = response.text
-        
+
+        # Build conversation history as a single prompt for multi-turn context
+        history_parts = []
+        for msg in request.messages[:-1]:
+            role_label = "User" if msg.role == "user" else "Assistant"
+            history_parts.append(f"{role_label}: {msg.content}")
+        latest_message = user_messages[-1].content
+        if history_parts:
+            full_prompt = "\n".join(history_parts) + f"\nUser: {latest_message}"
+        else:
+            full_prompt = latest_message
+
+        from src.reasoning import get_reasoner
+        reasoner = get_reasoner()
+        assistant_message = reasoner.reason(full_prompt, system_prompt=system_prompt)
+
         return JSONResponse(
             content={
                 "success": True,
                 "message": assistant_message,
-                "model": "gemini-2.0-flash-exp",
-                "provider": "gemini"
+                "model": reasoner.backend.model_name,
+                "provider": reasoner.provider,
             },
-            status_code=200
+            status_code=200,
         )
     
     except Exception as e:
